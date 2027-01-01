@@ -1,0 +1,8 @@
+dokkaebi
+dokkaebi-*
+dg
+trainer
+*.exe
+*.bin
+*.ckpt
+dist/
