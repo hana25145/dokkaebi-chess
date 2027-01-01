@@ -68,6 +68,7 @@ static void decode(const TrainRecord& r, float wdl, Sample& s) {
     s.target = wdl * res + (1.0f - wdl) * sigmoid(score / SCALE);
 }
 
+// p holds the folded weights when there is a factoriser: each bucket already includes the shared block.
 static double process(const Params& p, Params& g, const Sample& s) {
     alignas(64) float acc[2 * HL], grad[2 * HL];
     std::memcpy(acc, p.ftB, sizeof p.ftB);
@@ -76,11 +77,6 @@ static double process(const Params& p, Params& g, const Sample& s) {
         const float *a = p.ftW[s.us[i]], *b = p.ftW[s.them[i]];
         for (int k = 0; k < HL; k++) acc[k] += a[k];
         for (int k = 0; k < HL; k++) acc[HL + k] += b[k];
-        if (FACTOR) {
-            const float *c = p.ftW[INPUTS + s.us[i] % 768], *d = p.ftW[INPUTS + s.them[i] % 768];
-            for (int k = 0; k < HL; k++) acc[k] += c[k];
-            for (int k = 0; k < HL; k++) acc[HL + k] += d[k];
-        }
     }
     const float* w = p.outW[s.bucket];
     float out = p.outB[s.bucket];
@@ -102,11 +98,6 @@ static double process(const Params& p, Params& g, const Sample& s) {
         float *a = g.ftW[s.us[i]], *b = g.ftW[s.them[i]];
         for (int k = 0; k < HL; k++) a[k] += grad[k];
         for (int k = 0; k < HL; k++) b[k] += grad[HL + k];
-        if (FACTOR) {
-            float *c = g.ftW[INPUTS + s.us[i] % 768], *e = g.ftW[INPUTS + s.them[i] % 768];
-            for (int k = 0; k < HL; k++) c[k] += grad[k];
-            for (int k = 0; k < HL; k++) e[k] += grad[HL + k];
-        }
     }
     return double(err) * err;
 }
@@ -177,6 +168,11 @@ int main(int argc, char** argv) {
         for (float& x : P->ftB) x = 0.1f;
     }
 
+    // Folded copy used by the forward pass, refreshed after every step.
+    std::unique_ptr<Params> folded = FACTOR ? std::make_unique<Params>(*P) : nullptr;
+    const Params& E = FACTOR ? *folded : *P;
+    for (int i = 0; i < (FACTOR ? INPUTS : 0); i++) for (int k = 0; k < HL; k++) folded->ftW[i][k] += P->ftW[INPUTS + i % 768][k];
+
     // Simple fork-join pool.
     std::mutex mtx;
     std::condition_variable cv, cvDone;
@@ -225,7 +221,7 @@ int main(int argc, char** argv) {
                 Sample s;
                 for (int i = BATCH * t / T; i < BATCH * (t + 1) / T; i++) {
                     decode(batch[i], wdl, s);
-                    l += process(*P, *G[size_t(t)], s);
+                    l += process(E, *G[size_t(t)], s);
                 }
                 loss[size_t(t)] = l;
             });
@@ -237,22 +233,45 @@ int main(int argc, char** argv) {
             constexpr size_t ftN = offsetof(Params, ftB) / sizeof(float);
             constexpr size_t owA = offsetof(Params, outW) / sizeof(float), owB = offsetof(Params, outB) / sizeof(float);
             parallel([&](int t) {
-                const size_t a = N_PARAMS * size_t(t) / size_t(T), e = N_PARAMS * size_t(t + 1) / size_t(T);
                 float *p = reinterpret_cast<float*>(P.get()), *m = reinterpret_cast<float*>(M.get()), *v = reinterpret_cast<float*>(V.get());
-                for (size_t i = a; i < e; i++) {
+                auto adam = [&](size_t i, float g, float clip) {
+                    g /= BATCH;
+                    m[i] = b1 * m[i] + (1 - b1) * g;
+                    v[i] = b2 * v[i] + (1 - b2) * g * g;
+                    p[i] = p[i] * (1 - lr * 0.01f) - lr * m[i] * c1 / (std::sqrt(v[i] * c2) + 1e-8f);
+                    p[i] = std::clamp(p[i], -clip, clip);
+                };
+                // Input weights, one of the 768 inputs at a time through all buckets; the shared block gets the sum.
+                for (int j = 768 * t / T; j < 768 * (t + 1) / T; j++) {
+                    alignas(64) float sum[HL], shared[HL] = {};
+                    for (int f = j; f < INPUTS; f += 768) {
+                        std::memcpy(sum, G[0]->ftW[f], sizeof sum);
+                        std::memset(G[0]->ftW[f], 0, sizeof sum);
+                        for (int q = 1; q < T; q++) {
+                            float* gk = G[size_t(q)]->ftW[f];
+                            for (int k = 0; k < HL; k++) sum[k] += gk[k];
+                            std::memset(gk, 0, sizeof sum);
+                        }
+                        if (FACTOR) for (int k = 0; k < HL; k++) shared[k] += sum[k];
+                        for (int k = 0; k < HL; k++) adam(size_t(f) * HL + size_t(k), sum[k], FT_CLIP);
+                    }
+                    if (FACTOR) {
+                        for (int k = 0; k < HL; k++) adam(size_t(INPUTS + j) * HL + size_t(k), shared[k], FT_CLIP);
+                        for (int f = j; f < INPUTS; f += 768)
+                            for (int k = 0; k < HL; k++) folded->ftW[f][k] = P->ftW[f][k] + P->ftW[INPUTS + j][k];
+                    }
+                }
+                if (t != 0) return;
+                for (size_t i = ftN; i < N_PARAMS; i++) {
                     float g = 0;
                     for (int k = 0; k < T; k++) {
                         float* gk = reinterpret_cast<float*>(G[size_t(k)].get()) + i;
                         g += *gk;
                         *gk = 0;
                     }
-                    g /= BATCH;
-                    m[i] = b1 * m[i] + (1 - b1) * g;
-                    v[i] = b2 * v[i] + (1 - b2) * g * g;
-                    p[i] = p[i] * (1 - lr * 0.01f) - lr * m[i] * c1 / (std::sqrt(v[i] * c2) + 1e-8f);
-                    if (i < ftN) p[i] = std::clamp(p[i], -FT_CLIP, FT_CLIP);
-                    else if (i >= owA && i < owB) p[i] = std::clamp(p[i], -OUT_CLIP, OUT_CLIP);
+                    adam(i, g, i >= owA && i < owB ? OUT_CLIP : 1e30f);
                 }
+                if (FACTOR) std::memcpy(&folded->ftB, &P->ftB, sizeof(Params) - ftN * sizeof(float));
             });
         }
         // Validation against a fixed target blend, comparable between runs.
@@ -262,7 +281,7 @@ int main(int argc, char** argv) {
             Sample s;
             for (size_t i = nVal * size_t(t) / size_t(T); i < nVal * size_t(t + 1) / size_t(T); i++) {
                 decode(val[i], 0.3f, s);
-                l += process(*P, *G[size_t(t)], s);
+                l += process(E, *G[size_t(t)], s);
             }
             std::memset(G[size_t(t)].get(), 0, sizeof(Params));
             vl[size_t(t)] = l;

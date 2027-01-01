@@ -8,16 +8,18 @@ from other engines are used. The network is built into the executable, so no ext
 
 ## Strength
 
-Dokkaebi is not on a public rating list yet. The numbers below are our own, from matches against Stockfish 16
-limited to `UCI_Elo` 3190, at 10+0.1 with 1 thread and 16 MB hash.
+Dokkaebi is not on a public rating list yet. These are our own matches at 10+0.1 with 1 thread and 16 MB hash.
+The estimates use the opponents' CCRL Blitz ratings, but our games are much shorter than CCRL's, so please treat
+them with care.
 
-| Version | Games | W-D-L | Elo difference (95%) |
-|---|---|---|---|
-| 1.6 | 800 | 446-207-147 | +136 ± 22 |
-| 1.5 | 800 | 403-225-172 | +103 ± 21 |
+| Match | Games | W-D-L | Elo difference (95%) | Estimate |
+|---|---|---|---|---|
+| 1.7 vs SimpleChess 3.7.0 (3624) | 298 | 50-145-103 | -62 ± 28 | 3562 |
+| 1.6 vs SimpleChess 3.7.0 (3624) | 400 | 49-188-163 | -102 ± 26 | 3522 |
+| 1.6 vs Stormphrax 3.0.0 (3487) | 400 | 150-221-29 | +109 ± 22 | 3595 |
 
-Matches against other engines give quite different estimates at this short time control, so please treat any
-single number with care.
+The 1.7 match was planned for 400 games and stopped early to free the machine for training.
+The [development log](docs/개발일지.md) (in Korean) tells how the engine got here.
 
 ## Build
 

@@ -8,7 +8,7 @@
 #include "search.h"
 #include "thread.h"
 
-static const char* VERSION = "1.6";
+static const char* VERSION = "1.7";
 
 static u64 perft(const Position& pos, int depth) {
     MoveList l;
