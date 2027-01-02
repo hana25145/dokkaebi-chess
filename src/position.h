@@ -58,6 +58,7 @@ struct Position {
 private:
     Bitboard attackersTo(int s, Bitboard occ) const;
     bool epLegal(int from) const;
+    bool wrongBishop() const;
     void put(int pc, int s);
     void remove(int s);
     void updateState();

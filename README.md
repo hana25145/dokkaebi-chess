@@ -14,11 +14,13 @@ them with care.
 
 | Match | Games | W-D-L | Elo difference (95%) | Estimate |
 |---|---|---|---|---|
+| 1.8 vs SimpleChess 3.7.0 (3624) | 400 | 80-188-132 | -45 ± 25 | 3579 |
 | 1.7 vs SimpleChess 3.7.0 (3624) | 298 | 50-145-103 | -62 ± 28 | 3562 |
 | 1.6 vs SimpleChess 3.7.0 (3624) | 400 | 49-188-163 | -102 ± 26 | 3522 |
 | 1.6 vs Stormphrax 3.0.0 (3487) | 400 | 150-221-29 | +109 ± 22 | 3595 |
 
 The 1.7 match was planned for 400 games and stopped early to free the machine for training.
+The 1.8 match was played before the last speed improvements went in.
 The [development log](docs/개발일지.md) (in Korean) tells how the engine got here.
 
 ## Build

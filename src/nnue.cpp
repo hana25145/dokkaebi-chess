@@ -54,7 +54,43 @@ bool loadFile(const std::string& path) {
 
 void AccumulatorStack::reset(const Position& pos) {
     top = 0;
+    for (auto& side : cache)
+        for (Cached& c : side) {  // empty board
+            std::memcpy(c.v, net.ftB, sizeof net.ftB);
+            std::fill_n(c.byType, 6, Bitboard(0));
+            c.byColor[0] = c.byColor[1] = 0;
+        }
     pushDone(pos);
+}
+
+// Brings the cached accumulator of the king state up to date; only the pieces that differ cost time.
+void AccumulatorStack::refresh(const Position& pos, int persp) {
+    Accumulator& cur = stack[top];
+    const int king = cur.king[persp];
+    Cached& c = cache[persp][king];
+    const i16* add[64];
+    const i16* sub[64];
+    int nAdd = 0, nSub = 0;
+    for (int color = 0; color < 2; color++)
+        for (int pt = 0; pt < 6; pt++) {
+            const Bitboard now = pos.pieces(color, pt), old = c.byColor[color] & c.byType[pt];
+            for (Bitboard b = now & ~old; b;) add[nAdd++] = net.ftW[featureIndex(persp, king, color * 6 + pt, popLsb(b))];
+            for (Bitboard b = old & ~now; b;) sub[nSub++] = net.ftW[featureIndex(persp, king, color * 6 + pt, popLsb(b))];
+        }
+    i16* __restrict v = c.v;
+    int i = 0;
+    for (; i < std::min(nAdd, nSub); i++) {
+        const i16 *a = add[i], *s = sub[i];
+        for (int k = 0; k < HL; k++) v[k] = i16(v[k] + a[k] - s[k]);
+    }
+    for (int j = i; j < nAdd; j++)
+        for (int k = 0; k < HL; k++) v[k] = i16(v[k] + add[j][k]);
+    for (int j = i; j < nSub; j++)
+        for (int k = 0; k < HL; k++) v[k] = i16(v[k] - sub[j][k]);
+    std::copy_n(pos.byType, 6, c.byType);
+    std::copy_n(pos.byColor, 2, c.byColor);
+    std::memcpy(cur.v[persp], c.v, sizeof c.v);
+    cur.computed[persp] = true;
 }
 
 void AccumulatorStack::update(const Position& pos, int persp) {
@@ -66,15 +102,8 @@ void AccumulatorStack::update(const Position& pos, int persp) {
     while (i > 0 && !stack[i].computed[persp] && stack[i].king[persp] == king) i--;
 
     if (!stack[i].computed[persp] || stack[i].king[persp] != king) {
-        // The king changed its bucket or crossed the middle (or this is the root): rebuild from scratch.
-        i16* __restrict v = cur.v[persp];
-        std::memcpy(v, net.ftB, sizeof net.ftB);
-        for (Bitboard b = pos.occ(); b;) {
-            int s = popLsb(b);
-            const i16* w = net.ftW[featureIndex(persp, king, pos.board[s], s)];
-            for (int k = 0; k < HL; k++) v[k] += w[k];
-        }
-        cur.computed[persp] = true;
+        // The king changed its bucket or crossed the middle (or this is the root).
+        refresh(pos, persp);
         return;
     }
 

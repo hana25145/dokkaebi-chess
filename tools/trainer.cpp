@@ -204,9 +204,27 @@ int main(int argc, char** argv) {
 
     size_t cursor = 0;
     long step = 0;
+    int done = 0;
+    // STATE=<file>: everything needed to go on is kept there after each superbatch, and read at the start if present.
+    const char* state = std::getenv("STATE");
+    if (FILE* f = state ? std::fopen(state, "rb") : nullptr) {
+        int head[2];
+        const bool ok = std::fread(head, sizeof head, 1, f) == 1 && head[1] == superbatches && std::fread(&step, sizeof step, 1, f) == 1 &&
+                        std::fread(P.get(), sizeof(Params), 1, f) == 1 && std::fread(M.get(), sizeof(Params), 1, f) == 1 && std::fread(V.get(), sizeof(Params), 1, f) == 1;
+        std::fclose(f);
+        if (!ok) { std::puts("bad STATE"); return 1; }
+        done = head[0];
+        if (FACTOR) {
+            *folded = *P;
+            for (int i = 0; i < INPUTS; i++) for (int k = 0; k < HL; k++) folded->ftW[i][k] += P->ftW[INPUTS + i % 768][k];
+        }
+        rng = Rng(u64(1000 + done));
+        shuffle();
+        std::printf("going on after superbatch %d\n", done);
+    }
     std::vector<double> loss(static_cast<size_t>(T));
     auto t0 = std::chrono::steady_clock::now();
-    for (int sb = 1; sb <= superbatches; sb++) {
+    for (int sb = done + 1; sb <= superbatches; sb++) {
         const float prog = superbatches > 1 ? float(sb - 1) / float(superbatches - 1) : 1.0f;
         const float wdl = wdl0 + (wdl1 - wdl0) * prog;
         double total = 0;
@@ -290,9 +308,17 @@ int main(int argc, char** argv) {
         for (double l : vl) vt += l;
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::printf("sb %d/%d train %.6f val %.6f  %.2fM pos/s  %.0fs\n", sb, superbatches, total / BATCHES_PER_SB / BATCH,
-                    vt / double(nVal), double(sb) * BATCHES_PER_SB * BATCH / secs / 1e6, secs);
+                    vt / double(nVal), double(sb - done) * BATCHES_PER_SB * BATCH / secs / 1e6, secs);
         std::fflush(stdout);
         save(*P, out);
+        if (state) {
+            const std::string tmp = std::string(state) + ".tmp";
+            const int head[2] = {sb, superbatches};
+            FILE* f = std::fopen(tmp.c_str(), "wb");
+            const bool ok = f && std::fwrite(head, sizeof head, 1, f) == 1 && std::fwrite(&step, sizeof step, 1, f) == 1 && std::fwrite(P.get(), sizeof(Params), 1, f) == 1 &&
+                            std::fwrite(M.get(), sizeof(Params), 1, f) == 1 && std::fwrite(V.get(), sizeof(Params), 1, f) == 1;
+            if (!f || std::fclose(f) || !ok || std::rename(tmp.c_str(), state)) std::puts("could not save STATE");
+        }
     }
     { std::lock_guard<std::mutex> g(mtx); quit = true; }
     cv.notify_all();

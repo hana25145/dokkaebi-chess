@@ -249,6 +249,12 @@ int Worker::qsearch(const Position& pos, Stack* ss, int alpha, int beta) {
         return tte.score;
 
     const bool inCheck = pos.inCheck();
+    // Only captures are tried below, so a stalemate has to be looked for. It nearly always needs a side without pieces.
+    if (!inCheck && !pos.hasNonPawns(pos.stm)) {
+        MoveList l;
+        pos.generate<GEN_ALL>(l);
+        if (l.size == 0) return VALUE_DRAW;
+    }
     int best = matedIn(ply), raw = VALUE_NONE, futility = -VALUE_INF;
     const int alpha0 = alpha;
     if (inCheck) {
@@ -595,7 +601,7 @@ void Worker::printInfo(int depth, int alpha, int beta, int idx) {
         int m = rm.score > 0 ? (VALUE_MATE - rm.score + 1) / 2 : -(VALUE_MATE + rm.score) / 2;
         s += "mate " + std::to_string(m);
     } else {
-        s += "cp " + std::to_string(rm.score);
+        s += "cp " + std::to_string(rm.score * 100 / WIN_HALF);
     }
     if (rm.score >= beta) s += " lowerbound";
     else if (rm.score <= alpha) s += " upperbound";
@@ -643,6 +649,7 @@ void Worker::think(const Limits& lim, std::atomic<bool>& stop, std::atomic<bool>
     std::vector<int> prevScore(size_t(lines), -VALUE_INF);
     Move lastBest;
     int stability = 0, avgScore = VALUE_NONE;
+    bool failedLow = false;  // the best root move of the last window searched did not reach alpha
 
     for (rootDepth = 1; rootDepth <= limits.depth; rootDepth++) {
         for (pvIdx = 0; pvIdx < lines; pvIdx++) {
@@ -658,6 +665,7 @@ void Worker::think(const Limits& lim, std::atomic<bool>& stop, std::atomic<bool>
                 const int s = search<true>(root, ss, alpha, beta, std::max(1, rootDepth - fails), false);
                 std::stable_sort(rootMoves.begin() + pvIdx, rootMoves.end(),
                                  [](const RootMove& a, const RootMove& b) { return a.score > b.score; });
+                failedLow = rootMoves[size_t(pvIdx)].score <= alpha;
                 if (stop) break;
                 // Labelled with the window that was searched, before it is widened.
                 if ((s <= alpha || s >= beta) && verbose && nowMs() - limits.start > 3000) printInfo(rootDepth, alpha, beta, pvIdx);
@@ -679,8 +687,10 @@ void Worker::think(const Limits& lim, std::atomic<bool>& stop, std::atomic<bool>
         }
         if (stop) {
             // An unfinished iteration counts only if it already found a better move.
-            if (completedDepth > 0 && (pvIdx > 0 || rootMoves[0].score == -VALUE_INF || rootMoves[0].move == stable[0].move))
+            if (completedDepth > 0 && (pvIdx > 0 || failedLow || rootMoves[0].move == stable[0].move))
                 rootMoves = stable;
+            else if (verbose && rootMoves[0].score != -VALUE_INF)
+                printInfo(rootDepth, -VALUE_INF, VALUE_INF, 0);  // the move played is the one last shown
             break;
         }
         std::stable_sort(rootMoves.begin(), rootMoves.begin() + lines,

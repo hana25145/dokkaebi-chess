@@ -4,4 +4,4 @@
 FC=${6:-fastchess}; SF=${7:-stockfish}
 $FC -engine cmd=$1 name=dokkaebi -engine cmd=$SF name=sf$2 option.UCI_LimitStrength=true option.UCI_Elo=$2 \
   -each tc=$4 option.Hash=16 -openings file=$5 format=epd order=random -rounds $3 -games 2 -repeat \
-  -concurrency ${CC:-$(nproc)} -recover -ratinginterval 50 -draw movenumber=40 movecount=8 score=8 -resign movecount=4 score=800
+  -concurrency ${CC:-$(nproc)} -recover -ratinginterval 50 -draw movenumber=40 movecount=8 score=8 -resign movecount=4 score=800 twosided=true

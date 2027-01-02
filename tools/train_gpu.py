@@ -3,14 +3,17 @@
 usage: python train_gpu.py out.nnue --hl 1024 --kb 1 --sb 120 data1.bin data2.bin ...
 The last 200k records of the last file are held out for validation.
 Progress is kept in out.nnue.state; running the same command again resumes it.
+The data stay on disk and are read a buffer at a time, so they may be far larger than the memory.
 """
 import argparse, math, os, sys, time
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
 import torch.nn.functional as F
 
 BUCKETS, QA, QB, SCALE, CLIP = 8, 255, 64, 400.0, 1.98
 BATCH, PER_SB = 16384, 610  # one superbatch = 10M positions
+BLOCK = 32768  # records read from disk in one piece (1 MB)
 
 
 def king_bucket(kb):
@@ -82,6 +85,61 @@ class Net:
         os.replace(path + ".tmp", path)
 
 
+class Stream:
+    """Batches in random order. Every epoch visits all blocks of all files in a new random order; each buffer is filled
+    with random blocks and then shuffled completely. The next buffer is read while the present one is used."""
+    def __init__(self, paths, sizes, n, buffer, dev):
+        self.paths, self.dev, self.per = paths, dev, max(1, buffer // BLOCK)
+        self.blocks, left = [], n
+        for f, size in enumerate(sizes):
+            use = min(size, left); left -= use
+            self.blocks += [(f, at, min(BLOCK, use - at)) for at in range(0, use, BLOCK)]
+        self.pool = ThreadPoolExecutor(1)
+        self.epoch = self.buf = self.cursor = 0
+        self.data = None
+
+    def read(self, epoch, buf):
+        order = torch.randperm(len(self.blocks), generator=torch.Generator().manual_seed(1000 + epoch)).tolist()
+        pick = sorted(self.blocks[i] for i in order[buf * self.per:(buf + 1) * self.per])
+        out, at, files = torch.empty(sum(b[2] for b in pick), 32, dtype=torch.uint8), 0, {}
+        try:
+            for f, start, count in pick:
+                if f not in files: files[f] = open(self.paths[f], "rb")
+                files[f].seek(start * 32)
+                raw = np.fromfile(files[f], "u1", count * 32)
+                if len(raw) != count * 32: raise OSError(f"{self.paths[f]} is shorter than when training began")
+                out[at:at + count] = torch.from_numpy(raw).view(-1, 32)
+                at += count
+        finally:
+            for h in files.values(): h.close()
+        return out
+
+    def after(self, epoch, buf): return (epoch, buf + 1) if (buf + 1) * self.per < len(self.blocks) else (epoch + 1, 0)
+
+    def start(self, epoch=0, buf=0, cursor=0):
+        self.next = (epoch, buf)
+        self.job = self.pool.submit(self.read, epoch, buf)
+        self.advance()
+        self.cursor = cursor
+
+    def advance(self):
+        self.epoch, self.buf = self.next
+        fresh = self.job.result()
+        self.data = self.perm = None
+        self.data = fresh.to(self.dev)
+        g = torch.Generator(self.dev).manual_seed(1000003 * (self.epoch + 1) + self.buf)
+        self.perm = torch.randperm(len(self.data), generator=g, device=self.dev)
+        self.cursor = 0
+        self.next = self.after(self.epoch, self.buf)
+        self.job = self.pool.submit(self.read, *self.next)
+
+    def batch(self):
+        while self.cursor + BATCH > len(self.data): self.advance()
+        rec = self.data[self.perm[self.cursor:self.cursor + BATCH]]
+        self.cursor += BATCH
+        return rec
+
+
 def keep_awake():
     """Windows: no sleep while training and no throttling when the window is minimised."""
     if os.name != "nt": return
@@ -101,6 +159,7 @@ def main():
     a.add_argument("--hl", type=int, default=512); a.add_argument("--kb", type=int, default=1, choices=[1, 4])
     a.add_argument("--sb", type=int, default=60); a.add_argument("--lr", type=float, default=0.001)
     a.add_argument("--wdl", type=float, nargs=2, default=[0.2, 0.4])
+    a.add_argument("--buffer", type=int, default=30_000_000, help="records held in memory at once, 32 bytes each")
     a.add_argument("--device", default="cuda")
     a = a.parse_args()
     if a.device == "cuda" and not torch.cuda.is_available():
@@ -114,24 +173,21 @@ def main():
     total = sum(sizes)
     nval = min(total // 20, 200000)
     n = total - nval
-    config = dict(hl=a.hl, kb=a.kb, sb=a.sb, lr=a.lr, wdl=a.wdl, sizes=sizes)
-    room = torch.cuda.mem_get_info()[0] if gpu else 0
-    data = torch.empty(total, 32, dtype=torch.uint8, device=dev if gpu and room > total * 56 + 2.5e9 else "cpu")
-    at = 0
+    config = dict(hl=a.hl, kb=a.kb, sb=a.sb, lr=a.lr, wdl=a.wdl, sizes=sizes, buffer=a.buffer)
+    val, skip, parts = None, n, []
     for path, size in zip(a.data, sizes):
-        with open(path, "rb") as f:
-            left = size
-            while left:
-                raw = np.fromfile(f, "u1", min(left, 1 << 21) * 32)
-                rec = torch.from_numpy(raw).view(-1, 32)
-                data[at:at + len(rec)] = rec
-                at += len(rec); left -= len(rec)
-    print(f"{n} training positions, {nval} validation, data on {data.device.type}", flush=True)
-    val = data[n:].to(dev)
+        if skip < size:
+            with open(path, "rb") as f:
+                f.seek(skip * 32); parts.append(np.fromfile(f, "u1", (size - skip) * 32))
+        skip = max(0, skip - size)
+    val = torch.from_numpy(np.concatenate(parts)).view(-1, 32).to(dev)
+    if n < BATCH: sys.exit("too little data")
+    print(f"{n} training positions, {len(val)} validation, {min(a.buffer, n) * 32 / 2**30:.1f} GB held at once", flush=True)
 
     net = Net(a.hl, a.kb, dev)
     opt = torch.optim.AdamW(net.params(), lr=a.lr, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01, fused=gpu or None)
-    done, epoch, cursor = 0, 0, 0
+    done, at = 0, (0, 0, 0)
+    stream = Stream(a.data, sizes, n, a.buffer, dev)
     state = a.out + ".state"
     if os.path.exists(state):
         s = torch.load(state, map_location="cpu", weights_only=True)
@@ -140,14 +196,13 @@ def main():
         with torch.no_grad():
             for k, v in s["net"].items(): getattr(net, k).copy_(v)
         opt.load_state_dict(s["opt"])
-        done, epoch, cursor = s["done"], s["epoch"], s["cursor"]
+        done, at = s["done"], s["at"]
         print(f"resuming after superbatch {done}", flush=True)
-    order = lambda e: torch.randperm(n, generator=torch.Generator(data.device).manual_seed(1000 + e), device=data.device)
-    perm = order(epoch)
+    stream.start(*at)
 
     def checkpoint():
         torch.save(dict(config=config, net={k: getattr(net, k).detach().cpu() for k in net.names()},
-                        opt=opt.state_dict(), done=done, epoch=epoch, cursor=cursor), state + ".tmp")
+                        opt=opt.state_dict(), done=done, at=[stream.epoch, stream.buf, stream.cursor]), state + ".tmp")
         os.replace(state + ".tmp", state)
         net.save(a.out)
 
@@ -158,12 +213,7 @@ def main():
         for b in range(PER_SB):
             for grp in opt.param_groups:
                 grp["lr"] = a.lr * (0.005 + 0.995 * 0.5 * (1 + math.cos(math.pi * (done + b / PER_SB) / a.sb)))
-            if cursor + BATCH > n:
-                epoch += 1; cursor = 0
-                del perm
-                perm = order(epoch)
-            rec = data[perm[cursor:cursor + BATCH]].to(dev)
-            cursor += BATCH
+            rec = stream.batch()
             opt.zero_grad(set_to_none=True)
             loss = net.loss(rec, wdl)
             loss.backward()

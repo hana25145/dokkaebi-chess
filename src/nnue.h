@@ -55,6 +55,13 @@ public:
 
 private:
     void update(const Position& pos, int persp);
+    void refresh(const Position& pos, int persp);
+    // Refresh cache: the last accumulator built for each king state, and the pieces it contains.
+    struct Cached {
+        alignas(64) i16 v[HL];
+        Bitboard byType[6], byColor[2];
+    };
+    Cached cache[2][KING_BUCKETS * 2];
     Accumulator stack[MAX_PLY + 8];
     int top = 0;
 };

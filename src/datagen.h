@@ -15,3 +15,4 @@ static_assert(sizeof(TrainRecord) == 32);
 
 void runDatagen(const std::string& out, u64 positions, int nodes, int threads, u64 seed,
                 const std::string& seedFile = "");
+void runRescore(const std::string& in, const std::string& out, int nodes, int threads, u64 first = 0, u64 count = 0);

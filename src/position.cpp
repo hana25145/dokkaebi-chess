@@ -343,8 +343,21 @@ bool Position::seeGE(Move m, int threshold) const {
 }
 
 bool Position::insufficientMaterial() const {
-    if (byType[PAWN] | byType[ROOK] | byType[QUEEN]) return false;
-    return popcount(occ()) <= 3;
+    if (byType[ROOK] | byType[QUEEN]) return false;
+    return byType[PAWN] ? wrongBishop() : popcount(occ()) <= 3;
+}
+
+// Bishops and pawns on one rook file against a bare king that stands on or next to the promotion corner, which
+// the bishops do not cover. The king cannot be driven from the corner, so this is always a draw.
+bool Position::wrongBishop() const {
+    const Bitboard pawns = byType[PAWN];
+    if ((pawns & ~FILE_A && pawns & ~FILE_H) || byType[KNIGHT]) return false;
+    const int strong = byColor[WHITE] & pawns ? WHITE : BLACK, weak = strong ^ 1;
+    if (popcount(byColor[weak]) != 1) return false;
+    const int corner = (strong == WHITE ? 56 : 0) + (pawns & FILE_A ? 0 : 7), king = kingSq(weak);
+    constexpr Bitboard LIGHT = 0x55AA55AA55AA55AAULL;
+    const Bitboard covering = LIGHT >> corner & 1 ? LIGHT : ~LIGHT;
+    return !(byType[BISHOP] & covering) && std::max(std::abs(king % 8 - corner % 8), std::abs(king / 8 - corner / 8)) <= 1;
 }
 
 Move Position::parseUci(const std::string& s) const {

@@ -3,6 +3,11 @@
 #include <memory>
 #include <thread>
 #include <vector>
+#include <cstdlib>
+#include <new>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #include "types.h"
 
 enum Bound : int { BOUND_NONE = 0, BOUND_UPPER = 1, BOUND_LOWER = 2, BOUND_EXACT = 3 };
@@ -28,7 +33,13 @@ public:
     void resize(size_t mb, int threads = 1) {
         table.reset();
         count = mb * 1024 * 1024 / sizeof(Cluster);
-        table.reset(new Cluster[count]);
+        // 2 MB pages (Linux) save most of the address translation misses.
+        constexpr size_t PAGE = 2 << 20;
+        const size_t bytes = (count * sizeof(Cluster) + PAGE - 1) / PAGE * PAGE;
+        table.reset(static_cast<Cluster*>(::operator new(bytes, std::align_val_t(PAGE))));
+#ifdef __linux__
+        madvise(static_cast<void*>(table.get()), bytes, MADV_HUGEPAGE);
+#endif
         clear(threads);
     }
     void clear(int threads = 1) {
@@ -98,7 +109,8 @@ public:
 private:
     size_t index(u64 key) const { return size_t((static_cast<unsigned __int128>(key) * count) >> 64); }
     int quality(const Entry& e) const { return e.depth - 4 * ((age - (e.agePvBound >> 3)) & 31); }
-    std::unique_ptr<Cluster[]> table;
+    struct Free { void operator()(Cluster* p) const { ::operator delete(p, std::align_val_t(2 << 20)); } };
+    std::unique_ptr<Cluster[], Free> table;
     size_t count = 0;
     int age = 0;
 };

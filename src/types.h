@@ -74,6 +74,8 @@ struct Move {
 };
 constexpr Move NO_MOVE{};
 
+// Internal score at which Dokkaebi wins half of its own games. Reported as +1.00, as other engines do; display only.
+constexpr int WIN_HALF = 250;
 inline std::string squareName(int s) { return {char('a' + fileOf(s)), char('1' + rankOf(s))}; }
 inline std::string moveToUci(Move m) {
     if (!m) return "0000";

@@ -8,7 +8,7 @@
 #include "search.h"
 #include "thread.h"
 
-static const char* VERSION = "1.7";
+static const char* VERSION = "1.8";
 
 static u64 perft(const Position& pos, int depth) {
     MoveList l;
@@ -219,7 +219,7 @@ private:
         Position p;
         p.setFen(fen);
         if (popcount(p.pieces(WHITE, KING)) != 1 || popcount(p.pieces(BLACK, KING)) != 1 ||
-            (p.byType[PAWN] & (RANK_1 | RANK_1 << 56)) || p.opponentInCheck()) {
+            popcount(p.occ()) > 32 || (p.byType[PAWN] & (RANK_1 | RANK_1 << 56)) || p.opponentInCheck()) {
             std::puts("info string invalid position");
             return;
         }
@@ -329,6 +329,11 @@ int main(int argc, char** argv) {
         if (argc < 7) { std::puts("usage: datagen <out> <positions> <nodes> <threads> <seed> [net|-] [attack start data]"); return 1; }
         if (argc > 7 && std::string(argv[7]) != "-" && !nnue::loadFile(argv[7])) { std::puts("cannot load network"); return 1; }
         runDatagen(argv[2], std::strtoull(argv[3], nullptr, 10), std::atoi(argv[4]), std::atoi(argv[5]), std::strtoull(argv[6], nullptr, 10), argc > 8 ? argv[8] : "");
+        return 0;
+    }
+    if (cmd == "rescore") {
+        if (argc < 6) { std::puts("usage: rescore <in> <out> <nodes> <threads> [first] [count]"); return 1; }
+        runRescore(argv[2], argv[3], std::atoi(argv[4]), std::atoi(argv[5]), argc > 6 ? std::strtoull(argv[6], nullptr, 10) : 0, argc > 7 ? std::strtoull(argv[7], nullptr, 10) : 0);
         return 0;
     }
     if (cmd == "tune") {
